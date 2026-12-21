@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Locked In at Sinar Mart — Escape the Stockroom Before Dawn</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14202b; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Locked In at Sinar Mart: a one-room escape game. Click the poster, locker, chiller, vent and shutter, or use arrow keys and Enter."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module">
+import {
+  createState, examinePoster, pressKeypad, turnDial, tryChiller, openVent,
+  tryShutter, locksOpen, useHint, elapsedSeconds, rankFor, has, ITEMS,
+} from "./src/logic.js";
+
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const statusEl = document.getElementById("status");
+const W = 1280, H = 720;
+const state = createState();
+let panel = null;            // poster | locker | chiller | vent | shutter | shelves | counter
+let buttons = [];            // rebuilt every frame: {x,y,w,h,label,action,disabled}
+let hover = null, focusIdx = 0, muted = false, shakeUntil = 0, shelfClicks = 0;
+let audio = null;
+
+const HOTSPOTS = [
+  { id: "shelves", label: "SHELVES", x: 36, y: 118, w: 306, h: 422 },
+  { id: "poster", label: "PROMO POSTER", x: 366, y: 112, w: 196, h: 200 },
+  { id: "vent", label: "WALL VENT", x: 366, y: 330, w: 196, h: 92 },
+  { id: "counter", label: "COUNTER", x: 356, y: 438, w: 216, h: 104 },
+  { id: "locker", label: "STAFF LOCKER", x: 584, y: 168, w: 142, h: 374 },
+  { id: "chiller", label: "CHILLER", x: 748, y: 112, w: 180, h: 430 },
+  { id: "shutter", label: "SHUTTER DOOR", x: 950, y: 104, w: 292, h: 438 },
+];
+
+// ---------- staged screenshots (?shot=cover|keypad|dial|end) ----------
+const shot = new URLSearchParams(location.search).get("shot");
+function stage(name) {
+  state.phase = "play";
+  state.startedAt = Date.now() - 184000;
+  if (name === "cover" || name === "dial" || name === "end") {
+    state.seenPoster = true; state.lockerOpen = true; state.ventOpen = true;
+    state.inventory = ["screwdriver", "note", "key"];
+    state.hintsUsed = 1; state.dials = [18, 6, 19];
+    state.message = "Locker open, shutter key in hand. One lock left: the chiller dials from your note — eighteen, six, twenty-four.";
+  }
+  if (name === "keypad") {
+    state.seenPoster = true; state.keypadEntry = "72"; panel = "locker";
+    state.message = "Kopi 7, Teh 2… the poster prices are the locker code.";
+  }
+  if (name === "dial") panel = "chiller";
+  if (name === "end") {
+    state.chillerOpen = true; state.shutterOpen = true; state.phase = "escaped";
+    state.inventory = ["screwdriver", "note", "key", "crank"];
+    state.wrongCodes = 1; state.escapedAt = state.startedAt + 342000;
+    state.message = "Key turns, crank winds, dawn pours in. You are out before the morning shift.";
+  }
+}
+if (shot) stage(shot);
+
+// ---------- sound (WebAudio synth, no assets) ----------
+function tone(freq, dur = 0.09, type = "sine", delay = 0, vol = 0.05) {
+  if (muted) return;
+  try {
+    audio ??= new (window.AudioContext || window.webkitAudioContext)();
+    const t = audio.currentTime + delay;
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + dur);
+  } catch { /* sound is decoration */ }
+}
+const sClick = () => tone(660, 0.05, "triangle");
+const sBuzz = () => { tone(140, 0.22, "sawtooth", 0, 0.04); tone(118, 0.22, "sawtooth", 0.02, 0.04); };
+const sUnlock = () => [523, 659, 784].forEach((f, i) => tone(f, 0.14, "triangle", i * 0.09));
+const sRatchet = () => { for (let i = 0; i < 8; i++) tone(220 + i * 40, 0.04, "square", i * 0.07, 0.025); };
+const sDawn = () => [392, 523, 659, 784].forEach((f, i) => tone(f, 0.5, "sine", i * 0.13, 0.05));
+
+// ---------- drawing helpers ----------
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function fill(x, y, w, h, r, color) { rr(x, y, w, h, r); ctx.fillStyle = color; ctx.fill(); }
+function txt(s, x, y, size, color = "#fff", align = "left", weight = 700, font = "Verdana, Geneva, sans-serif") {
+  ctx.fillStyle = color; ctx.font = `${weight} ${size}px ${font}`;
+  ctx.textAlign = align; ctx.textBaseline = "middle"; ctx.fillText(s, x, y);
+}
+function wrap(s, x, y, maxW, size, color, lh = size * 1.35, weight = 600) {
+  ctx.font = `${weight} ${size}px Verdana, Geneva, sans-serif`;
+  const words = s.split(" "); let line = "", yy = y;
+  for (const word of words) {
+    if (ctx.measureText(line + word).width > maxW && line) {
+      txt(line.trim(), x, yy, size, color, "left", weight); yy += lh; line = "";
+    }
+    line += word + " ";
+  }
+  if (line.trim()) txt(line.trim(), x, yy, size, color, "left", weight);
+  return yy;
+}
+function button(x, y, w, h, label, action, opts = {}) {
+  const hot = hover && hover.x >= x && hover.x <= x + w && hover.y >= y && hover.y <= y + h;
+  fill(x, y, w, h, opts.r ?? 12, opts.disabled ? "#5b6b76" : hot ? (opts.hot ?? "#ffb02e") : (opts.color ?? "#ff8a1e"));
+  ctx.strokeStyle = "rgba(0,0,0,.35)"; ctx.lineWidth = 2; rr(x, y, w, h, opts.r ?? 12); ctx.stroke();
+  txt(label, x + w / 2, y + h / 2 + 1, opts.size ?? 19, opts.fg ?? "#231303", "center", 800);
+  buttons.push({ x, y, w, h, label, action, disabled: !!opts.disabled });
+}
+function pill(x, y, label, bg, fg = "#fff", size = 14) {
+  ctx.font = `800 ${size}px Verdana, sans-serif`;
+  const w = ctx.measureText(label).width + 22;
+  fill(x, y, w, 26, 13, bg); txt(label, x + w / 2, y + 14, size, fg, "center", 800);
+  return w;
+}
+function fmtTime(s) { return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
+
+// ---------- the room ----------
+function drawRoom(now) {
+  // wall + floor
+  const wall = ctx.createLinearGradient(0, 64, 0, 560);
+  wall.addColorStop(0, "#0f5e63"); wall.addColorStop(1, "#0a3f4a");
+  ctx.fillStyle = wall; ctx.fillRect(0, 64, W, 496);
+  ctx.fillStyle = "rgba(255,255,255,.05)";
+  for (let x = 0; x < W; x += 80) ctx.fillRect(x, 64, 2, 496);
+  const floor = ctx.createLinearGradient(0, 542, 0, 624);
+  floor.addColorStop(0, "#8a5a33"); floor.addColorStop(1, "#5e3b1f");
+  ctx.fillStyle = floor; ctx.fillRect(0, 542, W, 82);
+  ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.lineWidth = 2;
+  for (let x = -200; x < W + 200; x += 90) { ctx.beginPath(); ctx.moveTo(x, 624); ctx.lineTo(x + 60, 542); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(0, 583); ctx.lineTo(W, 583); ctx.stroke();
+  // warm lamp glow + string lights
+  const glow = ctx.createRadialGradient(640, 90, 40, 640, 90, 700);
+  glow.addColorStop(0, "rgba(255,190,90,.34)"); glow.addColorStop(1, "rgba(255,190,90,0)");
+  ctx.fillStyle = glow; ctx.fillRect(0, 64, W, 560);
+  const bulbColors = ["#ffd166", "#ff7b9c", "#7be0c3", "#ffb02e"];
+  for (let i = 0; i < 16; i++) {
+    const x = 30 + i * 81, y = 82 + Math.sin(i * 1.7) * 7;
+    ctx.strokeStyle = "rgba(0,0,0,.4)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x - 40, 74); ctx.quadraticCurveTo(x, y + 8, x + 40, 74); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y + 12, 7, 0, 7);
+    ctx.fillStyle = bulbColors[i % 4]; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y + 12, 13, 0, 7);
+    ctx.fillStyle = bulbColors[i % 4] + "33"; ctx.fill();
+  }
+  drawShelves(); drawPoster(); drawVent(); drawCounter();
+  drawLocker(); drawChiller(now); drawShutter(now);
+  // Mimi the shop cat, asleep on a crate — unbothered by locks.
+  fill(772, 570, 104, 50, 8, "#b07a3f");
+  ctx.strokeStyle = "rgba(0,0,0,.3)"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(772, 595); ctx.lineTo(876, 595); ctx.moveTo(824, 570); ctx.lineTo(824, 620); ctx.stroke();
+  txt("MIE ×24", 824, 608, 13, "#5e3b1f", "center", 900);
+  ctx.fillStyle = "#f4a259";
+  ctx.beginPath(); ctx.ellipse(824, 562, 42, 16, 0, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(858, 555, 14, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(849, 546); ctx.lineTo(852, 533); ctx.lineTo(858, 544); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(860, 544); ctx.lineTo(866, 533); ctx.lineTo(869, 546); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#c96f2e"; ctx.lineWidth = 6; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(786, 566); ctx.quadraticCurveTo(766, 554, 774, 540); ctx.stroke();
+  txt("z z", 880, 542, 15, "#bfe8f5", "left", 800);
+  // hotspot labels
+  for (const hs of HOTSPOTS) {
+    const active = hover && hover.x >= hs.x && hover.x <= hs.x + hs.w && hover.y >= hs.y && hover.y <= hs.y + hs.h;
+    const focused = HOTSPOTS[focusIdx] === hs && state.phase === "play" && !panel;
+    if (active || focused) {
+      ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 4; rr(hs.x - 3, hs.y - 3, hs.w + 6, hs.h + 6, 14); ctx.stroke();
+    }
+    const label = hs.id === "locker" && state.lockerOpen ? "LOCKER ✓ OPEN"
+      : hs.id === "chiller" && state.chillerOpen ? "CHILLER ✓ OPEN"
+      : hs.id === "shutter" && state.shutterOpen ? "SHUTTER ✓ OPEN" : hs.label;
+    ctx.font = "800 14px Verdana, sans-serif";
+    const w = ctx.measureText(label).width + 20;
+    const ly = hs.id === "counter" ? hs.y + hs.h - 14 : hs.y - 15;
+    fill(hs.x + hs.w / 2 - w / 2, ly, w, 27, 13, active || focused ? "#ffd166" : "rgba(10,25,32,.88)");
+    txt(label, hs.x + hs.w / 2, ly + 15, 14, active || focused ? "#231303" : "#ffe9bd", "center", 800);
+  }
+}
+
+function drawShelves() {
+  fill(36, 118, 306, 422, 10, "#123c46");
+  const rows = [
+    ["KOPI", "#e63946", "TEH", "#2a9d8f", "ROTI", "#f4a259"],
+    ["SUSU", "#4cc9f0", "MIE", "#ffb02e", "GULA", "#f1fa8c"],
+    ["SABUN", "#b388ff", "BERAS", "#90e0a8", "TELUR", "#ffd6a5"],
+    ["SNACK", "#ff7b9c", "SODA", "#4361ee", "BUAH", "#80ed99"],
+  ];
+  rows.forEach((row, r) => {
+    const y = 140 + r * 100;
+    for (let c = 0; c < 3; c++) {
+      const x = 52 + c * 98, name = row[c * 2], color = row[c * 2 + 1];
+      fill(x, y, 86, 72, 7, color);
+      fill(x, y, 86, 20, 7, "rgba(255,255,255,.35)");
+      txt(name, x + 43, y + 44, 19, "#17202a", "center", 900);
+      txt("SINAR", x + 43, y + 62, 10, "rgba(23,32,42,.65)", "center", 800);
+    }
+    fill(44, y + 76, 290, 9, 3, "#d9a05b");
+  });
+}
+
+function drawPoster() {
+  ctx.save(); ctx.translate(464, 212); ctx.rotate(-0.015); ctx.translate(-464, -212);
+  fill(366, 112, 196, 200, 8, "#fff6e3");
+  fill(366, 112, 196, 46, 8, "#e63946");
+  txt("PROMO!", 464, 138, 24, "#fff", "center", 900);
+  txt("harga spesial", 464, 156, 11, "#ffe3e3", "center", 700);
+  const items = [["KOPI", "7", "#e63946"], ["TEH", "2", "#2a9d8f"], ["ROTI", "9", "#e07a1f"], ["SUSU", "4", "#277da1"]];
+  items.forEach(([name, n, color], i) => {
+    const y = 190 + i * 32;
+    txt(name, 386, y, 18, "#263238", "left", 800);
+    ctx.beginPath(); ctx.arc(524, y, 14, 0, 7); ctx.fillStyle = color; ctx.fill();
+    txt(n, 524, y + 1, 19, "#fff", "center", 900);
+  });
+  ctx.restore();
+}
+
+function drawVent() {
+  fill(366, 330, 196, 92, 8, state.ventOpen ? "#0d2229" : "#9db4bd");
+  ctx.strokeStyle = "#5f7885"; ctx.lineWidth = 3; rr(366, 330, 196, 92, 8); ctx.stroke();
+  if (state.ventOpen) {
+    txt("key was taped here", 464, 376, 15, "#7be0c3", "center", 700);
+  } else {
+    for (let i = 0; i < 4; i++) fill(382, 344 + i * 19, 164, 9, 4, "#637e8b");
+    for (const [x, y] of [[378, 342], [550, 342], [378, 410], [550, 410]]) {
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.fillStyle = "#42565f"; ctx.fill();
+      ctx.strokeStyle = "#d7e6ec"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x - 4, y); ctx.lineTo(x + 4, y); ctx.stroke();
+    }
+  }
+}
+
+function drawCounter(now = performance.now()) {
+  fill(356, 486, 216, 56, 8, "#7a4a24");
+  fill(356, 478, 216, 14, 6, "#c98a4b");
+  // rice cooker with steam
+  fill(392, 424, 86, 58, 18, "#f2f2f2");
+  fill(392, 424, 86, 20, 10, "#e63946");
+  txt("NASI", 435, 464, 14, "#263238", "center", 900);
+  ctx.fillStyle = "rgba(255,255,255,.55)";
+  for (let i = 0; i < 3; i++) {
+    const x = 416 + i * 19 + Math.sin(now / 500 + i * 2) * 3;
+    ctx.beginPath(); ctx.arc(x, 412 - (i % 2) * 7, 5, 0, 7); ctx.fill();
+  }
+  // kettle + mug + instant noodle cup
+  fill(500, 440, 44, 42, 8, "#4cc9f0"); txt("TEH", 522, 462, 12, "#102a3a", "center", 900);
+  fill(548, 448, 20, 34, 4, "#ffd166"); txt("MIE", 558, 466, 9, "#7a3b06", "center", 900);
+}
+
+function drawLocker() {
+  fill(584, 168, 142, 374, 10, "#e07a1f");
+  fill(596, 182, 118, 346, 8, state.lockerOpen ? "#5e3410" : "#f49b45");
+  for (let i = 0; i < 4; i++) fill(616, 198 + i * 14, 78, 6, 3, "rgba(0,0,0,.28)");
+  if (state.lockerOpen) {
+    txt("screwdriver", 655, 300, 15, "#ffe9bd", "center", 800);
+    txt("+ note taken", 655, 326, 15, "#ffe9bd", "center", 800);
+    txt("✓", 655, 386, 54, "#7be0c3", "center", 900);
+  } else {
+    // keypad block
+    fill(622, 286, 66, 92, 8, "#17202a");
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++) {
+      ctx.beginPath(); ctx.arc(638 + c * 17, 304 + r * 18, 6, 0, 7);
+      ctx.fillStyle = "#ffd166"; ctx.fill();
+    }
+    txt("🔒", 655, 420, 34, "#fff", "center");
+    txt("4-digit code", 655, 462, 14, "#fff3e0", "center", 800);
+  }
+  fill(584, 168, 142, 34, 10, "#b85c12");
+  txt("STAFF", 655, 186, 17, "#fff", "center", 900);
+}
+
+function drawChiller(now) {
+  fill(748, 112, 180, 430, 12, "#dfeef5");
+  fill(748, 112, 180, 44, 12, "#277da1");
+  txt("❄ DINGIN ❄", 838, 135, 18, "#fff", "center", 900);
+  const glass = ctx.createLinearGradient(760, 164, 916, 470);
+  glass.addColorStop(0, state.chillerOpen ? "#bfe8f5" : "#9fd4e8");
+  glass.addColorStop(1, "#5e9db8");
+  fill(762, 164, 152, 300, 8, glass);
+  const canColors = ["#e63946", "#ffb02e", "#2a9d8f", "#4361ee", "#ff7b9c", "#80ed99"];
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 5; c++) {
+      const x = 774 + c * 29, y = 184 + r * 68;
+      fill(x, y, 22, 46, 5, canColors[(r * 5 + c) % 6]);
+      fill(x, y + 8, 22, 10, 3, "rgba(255,255,255,.55)");
+    }
+    fill(768, 236 + r * 68, 140, 6, 3, "rgba(255,255,255,.65)");
+  }
+  ctx.fillStyle = "rgba(255,255,255,.22)";
+  ctx.beginPath(); ctx.moveTo(790, 164); ctx.lineTo(850, 164); ctx.lineTo(790, 464); ctx.lineTo(762, 464); ctx.lineTo(762, 300); ctx.closePath(); ctx.fill();
+  if (state.chillerOpen) pill(782, 478, "CRANK TAKEN ✓", "#1d7a4f");
+  else {
+    // three dials on the door
+    state.dials.forEach((v, i) => {
+      const x = 792 + i * 46, y = 500;
+      ctx.beginPath(); ctx.arc(x, y, 19, 0, 7); ctx.fillStyle = "#17202a"; ctx.fill();
+      ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 3; ctx.stroke();
+      txt(String(v), x, y + 1, 17, "#ffd166", "center", 900);
+    });
+    txt("3 dials", 838, 530, 12, "#33505e", "center", 800);
+  }
+}
+
+function drawShutter(now) {
+  fill(950, 104, 292, 438, 10, "#33424e");
+  if (state.shutterOpen) {
+    const sky = ctx.createLinearGradient(0, 116, 0, 530);
+    sky.addColorStop(0, "#ffd166"); sky.addColorStop(0.55, "#ff9e6e"); sky.addColorStop(1, "#7be0c3");
+    fill(962, 116, 268, 414, 8, sky);
+    ctx.beginPath(); ctx.arc(1096, 330, 62, 0, 7); ctx.fillStyle = "#fff3b0"; ctx.fill();
+    ctx.fillStyle = "#14635a";
+    ctx.beginPath(); ctx.moveTo(962, 530); ctx.lineTo(1030, 420); ctx.lineTo(1110, 530); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(1060, 530); ctx.lineTo(1160, 400); ctx.lineTo(1230, 530); ctx.closePath(); ctx.fill();
+    txt("DAWN ☀", 1096, 180, 34, "#7a3b06", "center", 900);
+    // rolled-up shutter at top
+    for (let i = 0; i < 4; i++) fill(962, 116 + i * 17, 268, 14, 5, i % 2 ? "#8fa6b3" : "#a9bfca");
+  } else {
+    for (let i = 0; i < 15; i++) {
+      const y = 116 + i * 28;
+      fill(962, y, 268, 24, 5, i % 2 ? "#7e97a6" : "#9db4c1");
+      fill(962, y + 19, 268, 4, 2, "rgba(0,0,0,.25)");
+    }
+    // padlock + crank socket
+    fill(1048, 330, 96, 82, 14, "#ffb02e");
+    ctx.strokeStyle = "#e07a1f"; ctx.lineWidth = 13;
+    ctx.beginPath(); ctx.arc(1096, 332, 30, Math.PI, 0); ctx.stroke();
+    ctx.beginPath(); ctx.arc(1096, 364, 13, 0, 7); ctx.fillStyle = "#5e3410"; ctx.fill();
+    fill(1090, 364, 12, 26, 5, "#5e3410");
+    txt(has(state, "key") ? "key ✓" : "needs key", 1018, 452, 16, "#ffe9bd", "center", 900);
+    txt(has(state, "crank") ? "crank ✓" : "needs crank", 1174, 452, 16, "#ffe9bd", "center", 900);
+    ctx.beginPath(); ctx.arc(1174, 486, 17, 0, 7); ctx.fillStyle = "#17202a"; ctx.fill();
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 4; ctx.stroke();
+  }
+  fill(950, 104, 292, 36, 10, "#1d2b35");
+  txt("SINAR MART ☀", 1096, 123, 19, "#ffd166", "center", 900);
+}
+
+// ---------- HUD + inventory ----------
+function drawHud(now) {
+  fill(0, 0, W, 64, 0, "#0b1c24");
+  txt("LOCKED IN AT SINAR MART", 22, 33, 21, "#ffd166", "left", 900);
+  txt("escape the stockroom before dawn", 22, 52, 12, "#9fc6d4", "left", 600);
+  const secs = state.phase === "title" ? 0 : elapsedSeconds(state, Date.now());
+  pill(452, 19, `⏱ ${fmtTime(secs)}`, "#17384a", "#fff", 17);
+  const names = ["1 KEYPAD", "2 DIALS", "3 SHUTTER"];
+  const open = [state.lockerOpen, state.chillerOpen, state.shutterOpen];
+  names.forEach((n, i) => {
+    pill(580 + i * 128, 19, `${open[i] ? "✓" : "🔒"} ${n}`, open[i] ? "#1d7a4f" : "#3a2b16", open[i] ? "#dff7e8" : "#ffd9a0", 15);
+  });
+  if (state.phase === "play") {
+    button(990, 14, 150, 38, "💡 HINT +30s", () => { useHint(state); sClick(); say(); }, { color: "#2a9d8f", fg: "#fff", size: 16, r: 19 });
+    button(1154, 14, 104, 38, muted ? "🔇 MUTED" : "🔊 SOUND", () => { muted = !muted; sClick(); }, { color: "#33505e", fg: "#fff", size: 15, r: 19 });
+  }
+}
+
+function drawItemIcon(item, x, y) {
+  ctx.save(); ctx.translate(x, y); ctx.lineCap = "round";
+  if (item === "screwdriver") {
+    ctx.strokeStyle = "#c7d5dd"; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(-14, 14); ctx.lineTo(8, -8); ctx.stroke();
+    ctx.strokeStyle = "#e63946"; ctx.lineWidth = 11;
+    ctx.beginPath(); ctx.moveTo(6, -6); ctx.lineTo(16, -16); ctx.stroke();
+  } else if (item === "note") {
+    fill(-14, -17, 28, 34, 3, "#fff6e3");
+    ctx.strokeStyle = "#277da1"; ctx.lineWidth = 3;
+    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.moveTo(-9, -7 + i * 8); ctx.lineTo(9, -7 + i * 8); ctx.stroke(); }
+  } else if (item === "crank") {
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(-15, 12); ctx.lineTo(2, 12); ctx.lineTo(2, -8); ctx.lineTo(15, -8); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-15, 12, 6, 0, 7); ctx.fillStyle = "#e07a1f"; ctx.fill();
+  } else if (item === "key") {
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(-10, -8, 9, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-4, -2); ctx.lineTo(15, 15); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9, 9); ctx.lineTo(15, 4); ctx.moveTo(13, 13); ctx.lineTo(19, 8); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawInventory() {
+  fill(0, 624, W, 96, 0, "#0b1c24");
+  txt("INVENTORY", 22, 646, 14, "#9fc6d4", "left", 900);
+  const slots = ["screwdriver", "note", "key", "crank"];
+  slots.forEach((item, i) => {
+    const x = 22 + i * 136, owned = has(state, item);
+    fill(x, 660, 128, 50, 10, owned ? "#17384a" : "rgba(255,255,255,.06)");
+    ctx.strokeStyle = owned ? "#ffd166" : "rgba(255,255,255,.16)"; ctx.lineWidth = 2;
+    rr(x, 660, 128, 50, 10); ctx.stroke();
+    if (owned) { drawItemIcon(item, x + 24, 685); txt(ITEMS[item].name.replace(" handle", ""), x + 82, 686, 13, "#fff", "center", 800); }
+    else txt("· · ·", x + 64, 686, 16, "rgba(255,255,255,.3)", "center", 800);
+  });
+  wrap(state.message, 580, 650, 678, 17, "#ffe9bd", 24, 600);
+}
+
+// ---------- panels ----------
+function panelShell(title, subtitle) {
+  ctx.fillStyle = "rgba(4,14,20,.62)"; ctx.fillRect(0, 64, W, 560);
+  const shake = Date.now() < shakeUntil ? Math.sin(Date.now() / 28) * 7 : 0;
+  const x = 320 + shake, y = 104, w = 640, h = 472;
+  fill(x, y, w, h, 20, "#fff8ec");
+  ctx.strokeStyle = "#e07a1f"; ctx.lineWidth = 5; rr(x, y, w, h, 20); ctx.stroke();
+  fill(x, y, w, 66, 20, "#0f5e63"); fill(x, y + 40, w, 26, 0, "#0f5e63");
+  txt(title, x + 30, y + 34, 27, "#fff", "left", 900);
+  if (subtitle) txt(subtitle, x + w - 76, y + 34, 15, "#bfe8f5", "right", 700);
+  button(x + w - 58, y + 12, 44, 44, "✕", () => { panel = null; sClick(); }, { color: "#e63946", fg: "#fff", size: 20, r: 22 });
+  return { x, y, w, h };
+}
+
+function drawPanel() {
+  if (!panel) return;
+  if (panel === "poster") {
+    const p = panelShell("PROMO POSTER", "clue in plain sight");
+    txt("Harga spesial malam ini — special prices tonight:", p.x + 40, p.y + 108, 18, "#5a4632", "left", 700);
+    const items = [["☕ KOPI — coffee", "7", "#e63946"], ["🍵 TEH — tea", "2", "#2a9d8f"], ["🍞 ROTI — bread", "9", "#e07a1f"], ["🥛 SUSU — milk", "4", "#277da1"]];
+    items.forEach(([name, n, color], i) => {
+      const y = p.y + 158 + i * 62;
+      fill(p.x + 40, y - 26, 560, 52, 12, "#fff");
+      txt(name, p.x + 64, y, 23, "#263238", "left", 800);
+      ctx.beginPath(); ctx.arc(p.x + 548, y, 23, 0, 7); ctx.fillStyle = color; ctx.fill();
+      txt(n, p.x + 548, y + 1, 26, "#fff", "center", 900);
+    });
+    txt("Four prices. Four digits. Somewhere in this room, a keypad is listening.", p.x + 320, p.y + 428, 17, "#8a5a33", "center", 700);
+  } else if (panel === "locker") {
+    const p = panelShell("STAFF LOCKER", "lock 1 of 3 · keypad");
+    if (state.lockerOpen) {
+      txt("✓ OPEN", p.x + 320, p.y + 150, 44, "#1d7a4f", "center", 900);
+      wrap("Inside: a screwdriver and your chiller note — “dials: eighteen, six, twenty-four.” Both are in your inventory.", p.x + 70, p.y + 216, 500, 20, "#263238", 30);
+      button(p.x + 220, p.y + 356, 200, 56, "BACK TO ROOM", () => { panel = null; sClick(); });
+    } else {
+      txt("Enter the 4-digit code", p.x + 320, p.y + 102, 20, "#5a4632", "center", 800);
+      for (let i = 0; i < 4; i++) {
+        const x = p.x + 212 + i * 58;
+        fill(x, p.y + 126, 48, 58, 10, "#17202a");
+        txt(state.keypadEntry[i] ?? "·", x + 24, p.y + 156, 32, "#ffd166", "center", 900);
+      }
+      const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "⌫"];
+      keys.forEach((k, i) => {
+        const x = p.x + 196 + (i % 3) * 88, y = p.y + 196 + Math.floor(i / 3) * 58;
+        button(x, y, 76, 50, k, () => keypadPress(k), { color: k === "C" || k === "⌫" ? "#e63946" : "#17384a", fg: "#fff", size: 24 });
+      });
+      txt(state.seenPoster ? "Kopi · Teh · Roti · Susu — in poster order." : "You have not found the code yet. Look around the room.", p.x + 320, p.y + 446, 15, "#8a5a33", "center", 700);
+    }
+  } else if (panel === "chiller") {
+    const p = panelShell("CHILLER DIALS", "lock 2 of 3 · dial");
+    if (state.chillerOpen) {
+      txt("✓ OPEN — crank taken", p.x + 320, p.y + 160, 36, "#1d7a4f", "center", 900);
+      wrap("Cold air, soda crates, and the shutter crank handle. The shutter still needs its key and this crank.", p.x + 70, p.y + 230, 500, 20, "#263238", 30);
+      button(p.x + 220, p.y + 356, 200, 56, "BACK TO ROOM", () => { panel = null; sClick(); });
+    } else {
+      txt(has(state, "note") ? "Your note: “eighteen, six, twenty-four.”" : "Three dials. The numbers must be written down somewhere.", p.x + 320, p.y + 108, 19, "#5a4632", "center", 800);
+      state.dials.forEach((v, i) => {
+        const x = p.x + 150 + i * 170, y = p.y + 224;
+        ctx.beginPath(); ctx.arc(x, y, 62, 0, 7); ctx.fillStyle = "#17202a"; ctx.fill();
+        ctx.strokeStyle = v === [18, 6, 24][i] ? "#2a9d8f" : "#ffb02e"; ctx.lineWidth = 6; ctx.stroke();
+        for (let t = 0; t < 12; t++) {
+          const a = t / 12 * Math.PI * 2;
+          ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(x + Math.cos(a) * 48, y + Math.sin(a) * 48);
+          ctx.lineTo(x + Math.cos(a) * 56, y + Math.sin(a) * 56); ctx.stroke();
+        }
+        txt(String(v), x, y + 2, 44, "#ffd166", "center", 900);
+        button(x - 58, y + 78, 52, 48, "−", () => { turnDial(state, i, -1); tone(440 + v * 12, 0.05, "triangle"); }, { color: "#33505e", fg: "#fff", size: 26 });
+        button(x + 6, y + 78, 52, 48, "+", () => { turnDial(state, i, 1); tone(520 + v * 12, 0.05, "triangle"); }, { color: "#2a9d8f", fg: "#fff", size: 26 });
+      });
+      button(p.x + 190, p.y + 386, 260, 58, "PULL CHILLER DOOR", () => {
+        const r = tryChiller(state);
+        if (r.ok) sUnlock(); else { sBuzz(); shakeUntil = Date.now() + 350; }
+        say();
+      }, { size: 20 });
+    }
+  } else if (panel === "vent") {
+    const p = panelShell("WALL VENT", "four screws");
+    if (state.ventOpen) {
+      txt("✓ GRILLE OFF — key taken", p.x + 320, p.y + 160, 34, "#1d7a4f", "center", 900);
+      wrap("The shutter key was taped inside the duct, wrapped in a receipt. Past-you was careful. Present-you is grateful.", p.x + 70, p.y + 230, 500, 20, "#263238", 30);
+      button(p.x + 220, p.y + 356, 200, 56, "BACK TO ROOM", () => { panel = null; sClick(); });
+    } else {
+      for (let i = 0; i < 5; i++) fill(p.x + 120, p.y + 120 + i * 34, 400, 18, 8, "#9db4bd");
+      txt(has(state, "screwdriver") ? "Your screwdriver fits these screws." : "Fingernails will not turn these screws.", p.x + 320, p.y + 322, 19, "#5a4632", "center", 800);
+      button(p.x + 180, p.y + 356, 280, 58, has(state, "screwdriver") ? "UNSCREW THE GRILLE" : "TRY BY HAND", () => {
+        const r = openVent(state);
+        if (r.ok) sUnlock(); else { sBuzz(); shakeUntil = Date.now() + 350; }
+        say();
+      }, { size: 20, disabled: !has(state, "screwdriver") });
+    }
+  } else if (panel === "shutter") {
+    const p = panelShell("SHUTTER DOOR", "lock 3 of 3 · key + crank");
+    const rows = [
+      [has(state, "key"), "Shutter key", "taped inside the wall vent"],
+      [has(state, "crank"), "Crank handle", "behind the chiller soda crates"],
+    ];
+    rows.forEach(([ok, name, where], i) => {
+      const y = p.y + 150 + i * 86;
+      fill(p.x + 60, y - 36, 520, 72, 14, ok ? "#e3f6ea" : "#fdecec");
+      txt(ok ? "✓" : "✕", p.x + 104, y, 36, ok ? "#1d7a4f" : "#c92a2a", "center", 900);
+      txt(name, p.x + 140, y - 13, 23, "#263238", "left", 900);
+      txt(where, p.x + 140, y + 17, 15, "#6b7a83", "left", 600);
+    });
+    button(p.x + 150, p.y + 356, 340, 62, "🗝 WIND THE SHUTTER OPEN", () => {
+      const r = tryShutter(state);
+      if (r.ok) { panel = null; sRatchet(); setTimeout(sDawn, 650); }
+      else { sBuzz(); shakeUntil = Date.now() + 350; }
+      say();
+    }, { size: 21, disabled: !(has(state, "key") && has(state, "crank")) });
+  } else if (panel === "shelves") {
+    const p = panelShell("STOCK SHELVES", "counted twice already");
+    const lines = [
+      "Kopi, teh, roti, susu — the same four names as the promo poster, in the same order.",
+      "Instant noodles, rice, eggs, soap. Everything a neighbourhood needs at 2 a.m., except a working door.",
+      "You counted this shelf at midnight. It has not escaped either. Solidarity.",
+    ];
+    wrap(lines[shelfClicks % lines.length], p.x + 60, p.y + 140, 520, 21, "#263238", 32);
+    button(p.x + 220, p.y + 356, 200, 56, "BACK TO ROOM", () => { panel = null; sClick(); });
+  } else if (panel === "counter") {
+    const p = panelShell("COUNTER", "rice cooker still warm");
+    wrap("The rice cooker clicks to “warm”. A mug of teh, a noodle cup, and the till phone with a dead battery. Comforting, but none of it opens a shutter.", p.x + 60, p.y + 140, 520, 21, "#263238", 32);
+    txt("☕  🍜  🍚", p.x + 320, p.y + 292, 44, "#263238", "center");
+    button(p.x + 220, p.y + 356, 200, 56, "BACK TO ROOM", () => { panel = null; sClick(); });
+  }
+}
+
+function keypadPress(k) {
+  if (k === "⌫") { state.keypadEntry = state.keypadEntry.slice(0, -1); sClick(); return; }
+  const before = state.lockerOpen;
+  const r = pressKeypad(state, k);
+  if (!before && state.lockerOpen) sUnlock();
+  else if (r.reason === "wrong") { sBuzz(); shakeUntil = Date.now() + 400; }
+  else tone(700 + Number(k || 0) * 30, 0.06, "triangle");
+  say();
+}
+
+// ---------- title + ending ----------
+function drawTitle() {
+  ctx.fillStyle = "rgba(4,14,20,.55)"; ctx.fillRect(0, 64, W, 560);
+  fill(240, 120, 800, 430, 24, "rgba(11,28,36,.94)");
+  ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 4; rr(240, 120, 800, 430, 24); ctx.stroke();
+  txt("☀ SINAR MART ☀", 640, 172, 24, "#7be0c3", "center", 900);
+  txt("LOCKED IN AT", 640, 224, 54, "#fff", "center", 900);
+  txt("SINAR MART", 640, 282, 72, "#ffd166", "center", 900);
+  txt("Escape the stockroom before dawn — one room, three locks.", 640, 334, 20, "#d7e6ec", "center", 700);
+  wrap("Click the poster, locker, chiller, vent and shutter (or arrow keys + Enter). A clue hides in plain sight; hints cost +30 seconds.", 360, 376, 560, 17, "#9fc6d4", 25, 600);
+  button(490, 452, 300, 64, "▶  START THE SHIFT", startGame, { size: 23 });
+}
+function drawEnding(now) {
+  ctx.fillStyle = "rgba(4,14,20,.38)"; ctx.fillRect(0, 64, W, 560);
+  fill(300, 116, 680, 448, 24, "rgba(255,248,236,.97)");
+  ctx.strokeStyle = "#ffb02e"; ctx.lineWidth = 5; rr(300, 116, 680, 448, 24); ctx.stroke();
+  txt("☀ YOU ESCAPED! ☀", 640, 172, 46, "#b85c12", "center", 900);
+  txt("Out the shutter as the sky turns gold — morning shift saw nothing.", 640, 216, 18, "#5a4632", "center", 700);
+  const secs = elapsedSeconds(state, Date.now());
+  const { rank, title } = rankFor(secs, state.hintsUsed, state.wrongCodes);
+  ctx.beginPath(); ctx.arc(452, 330, 72, 0, 7); ctx.fillStyle = "#ffb02e"; ctx.fill();
+  ctx.strokeStyle = "#b85c12"; ctx.lineWidth = 5; ctx.stroke();
+  txt(rank, 452, 318, 64, "#fff", "center", 900);
+  txt("RANK", 452, 366, 15, "#7a3b06", "center", 900);
+  txt(title, 640, 262, 24, "#263238", "center", 900);
+  const stats = [
+    ["⏱ Escape time", fmtTime(secs)],
+    ["🔒 Locks opened", `${locksOpen(state)} / 3`],
+    ["💡 Hints used", String(state.hintsUsed)],
+    ["✕ Wrong codes", String(state.wrongCodes)],
+  ];
+  stats.forEach(([k, v], i) => {
+    const y = 300 + i * 44;
+    txt(k, 566, y, 19, "#5a4632", "left", 700);
+    txt(v, 872, y, 21, "#263238", "right", 900);
+  });
+  button(490, 478, 300, 60, "↻  PLAY AGAIN", () => location.reload(), { size: 22 });
+}
+
+// ---------- interaction ----------
+function say() { statusEl.textContent = state.message; }
+function startGame() {
+  state.phase = "play"; state.startedAt = Date.now(); sUnlock(); say();
+}
+function activate(id) {
+  if (state.phase !== "play") return;
+  sClick();
+  if (id === "poster") { examinePoster(state); panel = "poster"; }
+  else if (id === "shelves") { shelfClicks += 1; panel = "shelves"; }
+  else panel = id;
+  say();
+}
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+cv.addEventListener("pointermove", (e) => { hover = toGame(e); });
+cv.addEventListener("pointerdown", (e) => {
+  const p = toGame(e); hover = p;
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    const b = buttons[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return; }
+  }
+  if (state.phase === "play" && !panel) {
+    const hs = HOTSPOTS.find((h) => p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h);
+    if (hs) { focusIdx = HOTSPOTS.indexOf(hs); activate(hs.id); }
+  }
+});
+window.addEventListener("keydown", (e) => {
+  if (state.phase === "title" && (e.key === "Enter" || e.key === " ")) { startGame(); return; }
+  if (state.phase === "escaped" && e.key.toLowerCase() === "r") { location.reload(); return; }
+  if (e.key === "Escape") { panel = null; return; }
+  if (e.key.toLowerCase() === "m") { muted = !muted; return; }
+  if (state.phase !== "play") return;
+  if (e.key.toLowerCase() === "h" && !panel) { useHint(state); say(); return; }
+  if (panel === "locker" && /^[0-9]$/.test(e.key)) { keypadPress(e.key); return; }
+  if (panel === "locker" && e.key === "Backspace") { keypadPress("⌫"); return; }
+  if (!panel && ["ArrowRight", "ArrowDown", "Tab"].includes(e.key)) {
+    e.preventDefault(); focusIdx = (focusIdx + 1) % HOTSPOTS.length;
+  } else if (!panel && ["ArrowLeft", "ArrowUp"].includes(e.key)) {
+    focusIdx = (focusIdx + HOTSPOTS.length - 1) % HOTSPOTS.length;
+  } else if (!panel && e.key === "Enter") activate(HOTSPOTS[focusIdx].id);
+});
+
+// ---------- frame ----------
+function frame(now) {
+  buttons = [];
+  ctx.clearRect(0, 0, W, H);
+  drawRoom(now);
+  drawHud(now);
+  drawInventory();
+  if (state.phase === "title") drawTitle();
+  else if (state.phase === "escaped") drawEnding(now);
+  else drawPanel();
+  requestAnimationFrame(frame);
+}
+say();
+requestAnimationFrame(frame);
+window.__sinarMart = { state, activate, startGame };
+</script>
+</body>
+</html>
